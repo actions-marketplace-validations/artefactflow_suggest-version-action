@@ -2,7 +2,7 @@ name: Release
 
 # Publishes a release of the action: the container image it runs, its SBOM, the GitHub release, and the moving major tag consumers pin to.
 #
-# Pushing a release tag (v1.2.3, or a pre-release such as v1.2.3-rc.1) starts this workflow. The moving major tag (v1) does not match the pattern, and this workflow moves it with GITHUB_TOKEN, which never starts another run. A tag whose action.yml names a different image fails in the first job, before anything is published. To re-run a release, start it by hand and choose the tag (not a branch) under "Use workflow from".
+# The Cut release workflow pushes a release tag (v1.2.3, or a pre-release such as v1.2.3-rc.1), which starts this workflow; nobody else can create one (repository ruleset `release path`). The moving major tag (v1) does not match the pattern, so moving it (with the release deploy key, in the last job) does not start another run. A tag whose action.yml names a different image fails in the first job, before anything is published. To re-run a release, start it by hand and choose the tag (not a branch) under "Use workflow from".
 on:
   push:
     tags:
@@ -270,6 +270,8 @@ jobs:
     name: Publish release
     needs: [verify, sbom, promote]
     runs-on: ubuntu-latest
+    # The major tag below is pushed with the release deploy key, the only identity the `release path` ruleset lets create or move a v* tag. The key is a secret of this environment, which only main and v* tags can use.
+    environment: release
     permissions:
       contents: write
     steps:
@@ -277,6 +279,7 @@ jobs:
         with:
           ref: ${{ needs.verify.outputs.tag }}
           fetch-depth: 0
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
 
       - uses: actions/download-artifact@v8
         with:
@@ -335,6 +338,16 @@ jobs:
           name: sbom
           path: sbom
 
+      # The build time is the image's own org.opencontainers.image.created label, written when it was built. A re-run re-uses the published image, so it records the original build time rather than the re-run's. If the label cannot be read, the version is recorded without one.
+      - name: Read when the image was built
+        id: built
+        env:
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          created="$(docker buildx imagetools inspect "${IMAGE}@${DIGEST}" --format '{{json .Image}}' \
+            | jq -r 'if has("config") then .config.Labels["org.opencontainers.image.created"] else ([.[].config.Labels["org.opencontainers.image.created"]] | first) end // empty')" || created=""
+          echo "timestamp=${created}" >> "$GITHUB_OUTPUT"
+
       # ArtefactFlow keeps one vulnerability set per version, so the amd64 scan is recorded; both platforms come from the same Dockerfile. `if-exists: skip` makes a re-run converge instead of failing on the version it already created.
       - name: Record the release
         uses: artefactflow/publish-version-action@v1
@@ -346,6 +359,7 @@ jobs:
           lifecycle: ${{ contains(needs.verify.outputs.tag, '-') && 'beta' || 'release' }}
           is-default: ${{ !contains(needs.verify.outputs.tag, '-') }}
           hash: ${{ needs.image.outputs.digest }}
+          build-timestamp: ${{ steps.built.outputs.timestamp }}
           purl: ${{ needs.sbom.outputs.purl }}
           if-exists: skip
           upload-vulnerabilities: true
